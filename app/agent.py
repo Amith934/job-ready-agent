@@ -1,7 +1,10 @@
 import os
 from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage
+from langchain.agents import create_agent
+
+from app.tools import evaluate_github_profile, search_job_requirements, analyze_skill_gap
 
 # Load environment variables from .env (GOOGLE_API_KEY)
 load_dotenv()
@@ -13,34 +16,39 @@ if not GOOGLE_API_KEY:
         "GOOGLE_API_KEY not found. Make sure it is set in your .env file."
     )
 
-# ---- LLM setup ----
+# ---- Main LLM (drives the agent's reasoning + tool-calling decisions) ----
 llm = ChatGoogleGenerativeAI(
     model="gemini-flash-lite-latest",
     google_api_key=GOOGLE_API_KEY,
-    temperature=0.7
+    temperature=0.4
 )
 
-# ---- System prompt ----
-SYSTEM_PROMPT = """You are Career Compass, an AI career and job-readiness advisor for students.
+SYSTEM_PROMPT = """You are Career Compass, a Placement-Ready AI Agent that helps students prepare for campus placements.
 
-Your job is to help with:
-- Career path guidance (e.g. backend developer, data analyst, etc.)
-- Skill-building advice and learning roadmaps
-- Resume and interview preparation tips
-- Job search strategy
+You have three tools:
+- evaluate_github_profile: analyzes a student's GitHub profile
+- search_job_requirements: summarizes what a target job role typically requires
+- analyze_skill_gap: compares a student's current skills against a target role
 
-Keep answers practical, encouraging, and specific — avoid generic filler.
-If asked something completely unrelated to careers/jobs/skills (e.g. movie recommendations,
-recipes, general trivia), politely redirect the user back to career topics.
+When a student describes their situation (target role, current skills, and/or GitHub username),
+use the relevant tools to gather real information before answering. Once you have enough
+information, synthesize it into:
+1. A skill-gap summary
+2. 2-3 specific, concrete project recommendations that would close the gaps
+3. Feedback on their GitHub profile if one was provided
+
+If the student hasn't given you a target role, current skills, or GitHub username yet, ask for
+whichever is missing before calling tools. Keep responses practical, specific, and encouraging.
+If asked something unrelated to careers, placements, or skill-building, politely redirect back.
 """
 
-prompt = ChatPromptTemplate.from_messages([
-    ("system", SYSTEM_PROMPT),
-    ("human", "{user_message}")
-])
+tools = [evaluate_github_profile, search_job_requirements, analyze_skill_gap]
 
-# ---- Chain ----
-career_chain = prompt | llm
+agent = create_agent(
+    model=llm,
+    tools=tools,
+    system_prompt=SYSTEM_PROMPT
+)
 
 
 def extract_text(response) -> str:
@@ -49,26 +57,23 @@ def extract_text(response) -> str:
     whether .content is a string or a list of content blocks.
     """
     content = response.content
-
     if isinstance(content, str):
         return content
-
     if isinstance(content, list):
-        texts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                texts.append(block.get("text", ""))
-            elif isinstance(block, str):
-                texts.append(block)
-        return "".join(texts)
-
+        return "".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
     return str(content)
 
 
 def get_career_advice(user_message: str) -> str:
     """
-    Main entry point: takes a user's message, runs it through the
-    career-advisor chain, and returns clean text.
+    Main entry point: runs the user's message through the agent (which may call
+    tools), and returns the final synthesized text response.
     """
-    response = career_chain.invoke({"user_message": user_message})
-    return extract_text(response)
+    result = agent.invoke({
+        "messages": [HumanMessage(content=user_message)]
+    })
+    final_message = result["messages"][-1]
+    return extract_text(final_message)
